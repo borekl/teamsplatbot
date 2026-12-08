@@ -1,0 +1,50 @@
+# TeamSplatBot
+
+TeamSplatBot polls public Dungeon Crawl Stone Soup game logs over HTTPS and
+announces team deaths and wins to a Discord channel. It requires Python 3.11+
+and uses the standard library.
+
+## Configuration
+
+Copy `config.example.toml` and set your roster, Discord bot token and channel
+ID, and source URLs. Invite the bot to your server and grant it View Channel
+and Send Messages for the configured channel. Keep the populated TOML private.
+
+The roster applies across all servers. Matching is case-insensitive, and
+announcements retain the spelling from the log. Server codes are three or
+four uppercase letters. A game with `ktyp=winning` uses the win template.
+Quitting and leaving are skipped. Other nonempty `ktyp` values use the death
+template.
+
+Templates use named Python format fields drawn from the log, plus `{server}`.
+Values are strings, including durations and numbers. An optional field such
+as `{god| of %s}` adds its text only when `god` is present and nonempty.
+Missing required fields are reported to the journal. Discord mentions are disabled.
+
+## Run under systemd
+
+On a system with Python 3.11+ at `/usr/bin/python3`, run these commands from
+the repository root. Create the service account once.
+
+```sh
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin teamsplatbot
+sudo install -D -m 0644 teamsplatbot.py /opt/teamsplatbot/teamsplatbot.py
+sudo install -d -m 0750 -o root -g teamsplatbot /etc/teamsplatbot
+sudo install -m 0640 -o root -g teamsplatbot config.example.toml /etc/teamsplatbot/config.toml
+sudoedit /etc/teamsplatbot/config.toml
+sudo -u teamsplatbot /usr/bin/python3 /opt/teamsplatbot/teamsplatbot.py --check-config
+sudo install -m 0644 teamsplatbot.service /etc/systemd/system/teamsplatbot.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now teamsplatbot.service
+journalctl -u teamsplatbot.service -f
+```
+
+systemd creates the state directory at `/var/lib/teamsplatbot`. Run only one
+daemon per state file. Each new server and URL pair starts at the current end
+of its append-only log. Restarts reuse the saved position. Changing the roster
+or templates applies to newly processed records after a service restart.
+
+SQLite commits each source offset together with its queued announcements.
+Temporary Discord failures are retried. A restart can duplicate a message if
+Discord accepted it just before the daemon recorded delivery. An HTTP 400
+response is logged and the rejected message is discarded.

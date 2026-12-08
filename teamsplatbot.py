@@ -1,0 +1,316 @@
+"""Announce completed Dungeon Crawl Stone Soup games to Discord."""
+
+import argparse
+import json
+import logging
+import re
+import signal
+import sqlite3
+import time
+import tomllib
+from contextlib import closing
+from http.client import HTTPException
+from pathlib import Path
+from string import Formatter
+from threading import Event
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+LOG = logging.getLogger("teamsplatbot")
+CHUNK_SIZE = 256 * 1024
+TIMEOUT = 15
+FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS cursors (
+    server TEXT, url TEXT, offset INTEGER NOT NULL,
+    partial BLOB NOT NULL, skip_first INTEGER NOT NULL,
+    PRIMARY KEY (server, url)
+);
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY, channel TEXT NOT NULL, content TEXT NOT NULL
+);
+"""
+
+
+def parse_record(line):
+    fields = {}
+    # Doubled colons encode literal colons within a field.
+    for field in xlog_fields(line):
+        key, separator, value = field.partition("=")
+        if not separator or not FIELD.fullmatch(key) or key in fields:
+            raise ValueError("invalid log field")
+        fields[key] = value
+    return fields
+
+
+def xlog_fields(line):
+    start = 0
+    for match in re.finditer(r"::|:", line):
+        if match.group() == ":":
+            yield line[start:match.start()].replace("::", ":")
+            start = match.end()
+    yield line[start:].replace("::", ":")
+
+
+def compile_template(template):
+    parts = []
+    for literal, field, spec, conversion in Formatter().parse(template):
+        if field is not None and "|" in field and spec:
+            field, spec = f"{field}:{spec}", ""
+        parts.append((literal, field, spec, conversion))
+        if field is None:
+            continue
+        name, optional, pattern = field.partition("|")
+        if not FIELD.fullmatch(name) or "{" in spec or "}" in spec:
+            raise ValueError("invalid template placeholder")
+        if optional and (spec or conversion or (pattern and pattern.count("%s") != 1)):
+            raise ValueError("optional placeholders require one %s or an empty suffix")
+        if not optional:
+            # Values from xlog are strings.
+            ("{" + field + ("!" + conversion if conversion else "") +
+             (":" + spec if spec else "") + "}").format_map({field: ""})
+    return parts
+
+
+def render(parts, fields):
+    output = []
+    formatter = Formatter()
+    for literal, field, spec, conversion in parts:
+        output.append(literal)
+        if field is None:
+            continue
+        name, optional, pattern = field.partition("|")
+        if optional:
+            value = fields.get(name)
+            if value:
+                output.append(pattern.replace("%s", value))
+        else:
+            output.append(formatter.format_field(formatter.convert_field(fields[name], conversion), spec))
+    return "".join(output)
+
+
+def load_config(path):
+    with open(path, "rb") as source:
+        config = tomllib.load(source)
+    players = config["players"]
+    if not isinstance(players, list) or not all(isinstance(p, str) and p.strip() for p in players):
+        raise ValueError("players must be a list of account names")
+    interval = config.get("poll_interval_seconds", 60)
+    if type(interval) is not int or interval < 1:
+        raise ValueError("poll_interval_seconds must be a positive integer")
+    discord = config["discord"]
+    channel = discord["channel_id"]
+    token = discord["token"]
+    if not isinstance(channel, str) or not re.fullmatch(r"[1-9][0-9]*", channel):
+        raise ValueError("discord.channel_id must be a quoted Discord channel ID")
+    if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+        raise ValueError("discord.token must be a nonempty token without whitespace")
+    servers = config["servers"]
+    if not isinstance(servers, dict) or not servers:
+        raise ValueError("configure at least one source server")
+    for server, source in servers.items():
+        parsed = urlsplit(source["game_log_url"])
+        if not re.fullmatch(r"[A-Z]{3,4}", server) or parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError("server entries require a three- or four-letter code and an HTTPS URL")
+    config["players"] = {p.casefold() for p in players}
+    config["poll_interval_seconds"] = interval
+    config["templates"] = {
+        event: compile_template(config["templates"][event]) for event in ("died", "won")
+    }
+    return config
+
+
+def range_read(url, requested_range, offset=None):
+    """Read the initial tail byte or the next bounded block."""
+    request = Request(url, headers={"Range": requested_range, "Accept-Encoding": "identity"})
+    try:
+        response = urlopen(request, timeout=TIMEOUT)
+    except HTTPError as error:
+        with error:
+            end = error.headers.get("Content-Range", "")
+            if error.code == 416 and end == f"bytes */{offset if offset is not None else 0}":
+                return b"", offset or 0
+            raise
+    with response:
+        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+            raise ValueError("log server returned an encoded response")
+        if response.status == 200:
+            if offset is None:
+                total, last = 0, b""
+                while block := response.read(CHUNK_SIZE):
+                    total += len(block)
+                    last = block[-1:]
+                return last, total
+            remaining = offset
+            while remaining:
+                block = response.read(min(remaining, CHUNK_SIZE))
+                if not block:
+                    raise ValueError("log is shorter than its saved offset")
+                remaining -= len(block)
+            return response.read(CHUNK_SIZE), offset
+        match = CONTENT_RANGE.fullmatch(response.headers.get("Content-Range", ""))
+        if response.status != 206 or not match:
+            raise ValueError("invalid log range response")
+        start, end, size = map(int, match.groups())
+        length = end - start + 1
+        if not 0 < length <= CHUNK_SIZE or end >= size:
+            raise ValueError("invalid log range bounds")
+        if offset is None and (length != 1 or end + 1 != size):
+            raise ValueError("invalid initial log range")
+        if offset is not None and start != offset:
+            raise ValueError("log range starts at the wrong offset")
+        data = response.read(length + 1)
+        if len(data) != length:
+            raise ValueError("incomplete log range response")
+        return data, size
+
+
+def announcement(raw, server, config):
+    fields = parse_record(raw.rstrip(b"\r").decode("utf-8"))
+    name, outcome = fields["name"], fields["ktyp"]
+    if not name or not outcome:
+        raise ValueError("empty player name or ktyp")
+    if name.casefold() not in config["players"] or outcome in {"quitting", "leaving"}:
+        return None
+    event = "won" if outcome == "winning" else "died"
+    fields["server"] = server
+    try:
+        content = render(config["templates"][event], fields)
+    except KeyError as error:
+        raise ValueError(f"{event} template missing field {error.args[0]}") from error
+    if not content.strip() or len(content.encode("utf-16-le")) // 2 > 2000:
+        raise ValueError(f"{event} template produced empty or oversized content")
+    return content
+
+
+def poll(db, server, url, config):
+    cursor = db.execute(
+        "SELECT offset, partial, skip_first FROM cursors WHERE server=? AND url=?", (server, url)
+    ).fetchone()
+    if cursor is None:
+        last, end = range_read(url, "bytes=-1")
+        with db:
+            db.execute("INSERT INTO cursors VALUES (?, ?, ?, ?, ?)",
+                       (server, url, end, b"", bool(last and last != b"\n")))
+        LOG.info("%s initialized at byte %d", server, end)
+        return
+    offset, partial, skip_first = cursor
+    block, _ = range_read(url, f"bytes={offset}-{offset + CHUNK_SIZE - 1}", offset)
+    if not block:
+        return
+    *lines, partial = (partial + block).split(b"\n")
+    if skip_first:
+        if lines:
+            lines = lines[1:]
+            skip_first = False
+        else:
+            partial = b""
+    with db:
+        for line in lines:
+            try:
+                content = announcement(line, server, config)
+            except (ValueError, KeyError) as error:
+                LOG.warning("%s malformed record or announcement: %s", server, error)
+                continue
+            if content is not None:
+                db.execute("INSERT INTO outbox(channel, content) VALUES (?, ?)",
+                           (config["discord"]["channel_id"], content))
+        db.execute("UPDATE cursors SET offset=?, partial=?, skip_first=? WHERE server=? AND url=?",
+                   (offset + len(block), partial, skip_first, server, url))
+
+
+def post_message(channel, content, token):
+    request = Request(
+        f"https://discord.com/api/v10/channels/{channel}/messages",
+        data=json.dumps({"content": content, "allowed_mentions": {"parse": []}}).encode(),
+        headers={"Authorization": f"Bot {token}", "Content-Type": "application/json",
+                 "User-Agent": "DiscordBot (https://github.com/borekl/teamsplatbot, 0.1)"},
+        method="POST",
+    )
+    with urlopen(request, timeout=TIMEOUT):
+        pass
+
+
+def deliver(db, token, stop, backoff):
+    """Drain a bounded batch and return the time and backoff for the next attempt."""
+    for message_id, channel, content in db.execute(
+        "SELECT id, channel, content FROM outbox ORDER BY id LIMIT 25"
+    ).fetchall():
+        if stop.is_set():
+            break
+        try:
+            post_message(channel, content, token)
+        except HTTPError as error:
+            with error:
+                LOG.warning("Discord returned HTTP %d for queued message %d", error.code, message_id)
+                if error.code == 429:
+                    try:
+                        delay = float(json.load(error)["retry_after"])
+                    except (ValueError, TypeError, KeyError):
+                        delay = backoff
+                    return time.monotonic() + max(1, delay), backoff
+                if error.code == 400:
+                    with db:
+                        db.execute("DELETE FROM outbox WHERE id=?", (message_id,))
+                    continue
+                return time.monotonic() + backoff, min(backoff * 2, 300)
+        except (URLError, OSError, HTTPException):
+            LOG.warning("Discord network failure for queued message %d", message_id)
+            return time.monotonic() + backoff, min(backoff * 2, 300)
+        with db:
+            db.execute("DELETE FROM outbox WHERE id=?", (message_id,))
+        backoff = 1
+    return time.monotonic() + 1, backoff
+
+
+def run(db, config, stop):
+    next_poll = next_delivery = 0
+    backoff = 1
+    while not stop.is_set():
+        if time.monotonic() >= next_poll:
+            for server, source in config["servers"].items():
+                if stop.is_set():
+                    break
+                try:
+                    poll(db, server, source["game_log_url"], config)
+                except (URLError, OSError, HTTPException, ValueError) as error:
+                    LOG.warning("%s poll failed: %s", server, error)
+            next_poll = time.monotonic() + config["poll_interval_seconds"]
+        if not stop.is_set() and time.monotonic() >= next_delivery:
+            next_delivery, backoff = deliver(db, config["discord"]["token"], stop, backoff)
+        stop.wait(max(0, min(next_poll, next_delivery) - time.monotonic()))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path("/etc/teamsplatbot/config.toml"))
+    parser.add_argument("--state", type=Path, default=Path("/var/lib/teamsplatbot/state.sqlite3"))
+    parser.add_argument("--check-config", action="store_true")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        config = load_config(args.config)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        # A TOML parser error can include input text. Keep credentials out of logs.
+        if isinstance(error, tomllib.TOMLDecodeError):
+            parser.error("invalid TOML configuration")
+        parser.error(str(error))
+    if args.check_config:
+        LOG.info("Configuration valid")
+        return
+    stop = Event()
+
+    def request_stop(_signal, _frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    with closing(sqlite3.connect(args.state)) as db:
+        db.executescript(SCHEMA)
+        run(db, config, stop)
+
+
+if __name__ == "__main__":
+    main()

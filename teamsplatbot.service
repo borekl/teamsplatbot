@@ -1,0 +1,22 @@
+[Unit]
+Description=TeamSplatBot DCSS Discord announcer
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=teamsplatbot
+Group=teamsplatbot
+StateDirectory=teamsplatbot
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/teamsplatbot/teamsplatbot.py
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
