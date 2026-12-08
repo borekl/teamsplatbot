@@ -1,4 +1,4 @@
-"""Announce completed Dungeon Crawl Stone Soup games to Discord."""
+"""Announce Dungeon Crawl Stone Soup games and milestones to Discord."""
 
 import argparse
 import json
@@ -110,14 +110,28 @@ def load_config(path):
     servers = config["servers"]
     if not isinstance(servers, dict) or not servers:
         raise ValueError("configure at least one source server")
+    feeds = []
     for server, source in servers.items():
-        parsed = urlsplit(source["game_log_url"])
-        if not re.fullmatch(r"[A-Z]{3,4}", server) or parsed.scheme != "https" or not parsed.hostname:
-            raise ValueError("server entries require a three- or four-letter code and an HTTPS URL")
+        if not re.fullmatch(r"[A-Z]{3,4}", server):
+            raise ValueError("server entries require a three- or four-letter code")
+        if source.get("milestones_log_url") == source["game_log_url"]:
+            raise ValueError(f"{server} requires distinct game and milestones log URLs")
+        for key in ("game_log_url", "milestones_log_url"):
+            if key not in source:
+                continue
+            url = source[key]
+            parsed = urlsplit(url)
+            if parsed.scheme != "https" or not parsed.hostname:
+                raise ValueError(f"{server}.{key} must be an HTTPS URL")
+            feeds.append((server, key, url))
+    events = ["died", "won"]
+    if any(key == "milestones_log_url" for _, key, _ in feeds):
+        events.extend(("started", "milestone"))
+    config["feeds"] = feeds
     config["players"] = {p.casefold() for p in players}
     config["poll_interval_seconds"] = interval
     config["templates"] = {
-        event: compile_template(config["templates"][event]) for event in ("died", "won")
+        event: compile_template(config["templates"][event]) for event in events
     }
     return config
 
@@ -167,14 +181,20 @@ def range_read(url, requested_range, offset=None):
         return data, size
 
 
-def announcement(raw, server, config):
+def announcement(raw, server, config, feed="game_log_url"):
     fields = parse_record(raw.rstrip(b"\r").decode("utf-8"))
-    name, outcome = fields["name"], fields["ktyp"]
+    classification = "type" if feed == "milestones_log_url" else "ktyp"
+    name, outcome = fields["name"], fields[classification]
     if not name or not outcome:
-        raise ValueError("empty player name or ktyp")
-    if name.casefold() not in config["players"] or outcome in {"quitting", "leaving"}:
+        raise ValueError(f"empty player name or {classification}")
+    if name.casefold() not in config["players"]:
         return None
-    event = "won" if outcome == "winning" else "died"
+    if feed == "milestones_log_url":
+        event = "started" if outcome == "begin" else "milestone"
+    else:
+        if outcome in {"quitting", "leaving"}:
+            return None
+        event = "won" if outcome == "winning" else "died"
     fields["server"] = server
     try:
         content = render(config["templates"][event], fields)
@@ -185,7 +205,7 @@ def announcement(raw, server, config):
     return content
 
 
-def poll(db, server, url, config):
+def poll(db, server, url, config, feed="game_log_url"):
     cursor = db.execute(
         "SELECT offset, partial, skip_first FROM cursors WHERE server=? AND url=?", (server, url)
     ).fetchone()
@@ -194,7 +214,7 @@ def poll(db, server, url, config):
         with db:
             db.execute("INSERT INTO cursors VALUES (?, ?, ?, ?, ?)",
                        (server, url, end, b"", bool(last and last != b"\n")))
-        LOG.info("%s initialized at byte %d", server, end)
+        LOG.info("%s %s initialized at byte %d", server, feed, end)
         return
     offset, partial, skip_first = cursor
     block, _ = range_read(url, f"bytes={offset}-{offset + CHUNK_SIZE - 1}", offset)
@@ -210,9 +230,9 @@ def poll(db, server, url, config):
     with db:
         for line in lines:
             try:
-                content = announcement(line, server, config)
+                content = announcement(line, server, config, feed)
             except (ValueError, KeyError) as error:
-                LOG.warning("%s malformed record or announcement: %s", server, error)
+                LOG.warning("%s %s malformed record or announcement: %s", server, feed, error)
                 continue
             if content is not None:
                 db.execute("INSERT INTO outbox(channel, content) VALUES (?, ?)",
@@ -239,7 +259,7 @@ def deliver(db, token, stop, backoff, startup_channel):
         "SELECT id, channel, content FROM outbox ORDER BY id LIMIT 25"
     ).fetchall()
     if startup_channel is not None:
-        messages.insert(0, (None, startup_channel, "TeamSplatBot is online and watching for DCSS deaths and wins."))
+        messages.insert(0, (None, startup_channel, "TeamSplatBot is online and watching for DCSS events."))
     for message_id, channel, content in messages:
         if stop.is_set():
             break
@@ -289,13 +309,13 @@ def run(db, config, stop):
                 db, config["discord"]["token"], stop, backoff, startup_channel
             )
         if time.monotonic() >= next_poll:
-            for server, source in config["servers"].items():
+            for server, feed, url in config["feeds"]:
                 if stop.is_set():
                     break
                 try:
-                    poll(db, server, source["game_log_url"], config)
+                    poll(db, server, url, config, feed)
                 except (URLError, OSError, HTTPException, ValueError) as error:
-                    LOG.warning("%s poll failed: %s", server, error)
+                    LOG.warning("%s %s poll failed: %s", server, feed, error)
             next_poll = time.monotonic() + config["poll_interval_seconds"]
         stop.wait(max(0, min(next_poll, next_delivery) - time.monotonic()))
 

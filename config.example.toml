@@ -7,7 +7,10 @@ token = "replace-with-bot-token"
 
 [servers.CXC]
 game_log_url = "https://crawl.xtahua.com/crawl/meta/0.35/logfile"
+milestones_log_url = "https://crawl.xtahua.com/crawl/meta/0.35/milestones"
 
 [templates]
 died = "{name} (L{xl} {char}{god| of %s}) ({place}) {tmsg} ({server} {v}) [turns: {turn}, duration: {dur}{urune|, runes: %s}]"
 won = "**{name} (L{xl} {char}{god| of %s}) {tmsg} with {urune} runes** ({server} {v}) [turns: {turn}, duration: {dur}]"
+started = "{name} (L{xl} {char}{god| of %s}) {milestone} [{server} {v}]"
+milestone = "{name} (L{xl} {char}{god| of %s}) {milestone} ({place}) [turns: {turn}, duration: {dur}{urune|, runes: %s}, {server} {v}]"

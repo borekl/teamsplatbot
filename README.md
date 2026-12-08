@@ -1,7 +1,7 @@
 # TeamSplatBot
 
 TeamSplatBot polls public Dungeon Crawl Stone Soup game logs over HTTPS and
-announces team deaths and wins to a Discord channel. It requires Python 3.11+
+announces team deaths, wins, and milestones to a Discord channel. It requires Python 3.11+
 and uses the standard library.
 
 ## Configuration
@@ -15,6 +15,11 @@ announcements retain the spelling from the log. Server codes are three or
 four uppercase letters. A game with `ktyp=winning` uses the win template.
 Quitting and leaving are skipped. Other nonempty `ktyp` values use the death
 template.
+
+To enable milestones for a server, set its `milestones_log_url` and add the
+`started` and `milestone` templates from the example TOML. The bot announces
+every milestone for tracked players. Records with `type=begin` use the
+`started` template. Each new milestones feed starts at the end of its log.
 
 Templates use named Python format fields drawn from the log, plus `{server}`.
 Values are strings, including durations and numbers. An optional field such
