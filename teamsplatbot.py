@@ -248,10 +248,20 @@ def deliver(db, token, stop, backoff, startup_channel):
             post_message(channel, content, token)
         except HTTPError as error:
             with error:
-                LOG.warning("Discord returned HTTP %d for %s", error.code, label)
+                try:
+                    details = json.load(error)
+                except (ValueError, HTTPException, OSError):
+                    details = {}
+                if not isinstance(details, dict):
+                    details = {}
+                api_code = details.get("code")
+                LOG.warning(
+                    "Discord returned HTTP %d for %s in channel %s (API code: %s)",
+                    error.code, label, channel, api_code if type(api_code) is int else "unavailable",
+                )
                 if error.code == 429:
                     try:
-                        delay = float(json.load(error)["retry_after"])
+                        delay = float(details["retry_after"])
                     except (ValueError, TypeError, KeyError):
                         delay = backoff
                     return time.monotonic() + max(1, delay), backoff, startup_channel
