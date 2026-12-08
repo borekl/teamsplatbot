@@ -233,42 +233,51 @@ def post_message(channel, content, token):
         pass
 
 
-def deliver(db, token, stop, backoff):
-    """Drain a bounded batch and return the time and backoff for the next attempt."""
-    for message_id, channel, content in db.execute(
+def deliver(db, token, stop, backoff, startup_channel):
+    """Send the pending startup message and a bounded batch of game events."""
+    messages = db.execute(
         "SELECT id, channel, content FROM outbox ORDER BY id LIMIT 25"
-    ).fetchall():
+    ).fetchall()
+    if startup_channel is not None:
+        messages.insert(0, (None, startup_channel, "TeamSplatBot is online and watching for DCSS deaths and wins."))
+    for message_id, channel, content in messages:
         if stop.is_set():
             break
+        label = "startup announcement" if message_id is None else f"queued message {message_id}"
         try:
             post_message(channel, content, token)
         except HTTPError as error:
             with error:
-                LOG.warning("Discord returned HTTP %d for queued message %d", error.code, message_id)
+                LOG.warning("Discord returned HTTP %d for %s", error.code, label)
                 if error.code == 429:
                     try:
                         delay = float(json.load(error)["retry_after"])
                     except (ValueError, TypeError, KeyError):
                         delay = backoff
-                    return time.monotonic() + max(1, delay), backoff
-                if error.code == 400:
-                    with db:
-                        db.execute("DELETE FROM outbox WHERE id=?", (message_id,))
-                    continue
-                return time.monotonic() + backoff, min(backoff * 2, 300)
+                    return time.monotonic() + max(1, delay), backoff, startup_channel
+                if error.code != 400:
+                    return time.monotonic() + backoff, min(backoff * 2, 300), startup_channel
         except (URLError, OSError, HTTPException):
-            LOG.warning("Discord network failure for queued message %d", message_id)
-            return time.monotonic() + backoff, min(backoff * 2, 300)
-        with db:
-            db.execute("DELETE FROM outbox WHERE id=?", (message_id,))
+            LOG.warning("Discord network failure for %s", label)
+            return time.monotonic() + backoff, min(backoff * 2, 300), startup_channel
+        if message_id is None:
+            startup_channel = None
+        else:
+            with db:
+                db.execute("DELETE FROM outbox WHERE id=?", (message_id,))
         backoff = 1
-    return time.monotonic() + 1, backoff
+    return time.monotonic() + 1, backoff, startup_channel
 
 
 def run(db, config, stop):
     next_poll = next_delivery = 0
     backoff = 1
+    startup_channel = config["discord"]["channel_id"]
     while not stop.is_set():
+        if time.monotonic() >= next_delivery:
+            next_delivery, backoff, startup_channel = deliver(
+                db, config["discord"]["token"], stop, backoff, startup_channel
+            )
         if time.monotonic() >= next_poll:
             for server, source in config["servers"].items():
                 if stop.is_set():
@@ -278,8 +287,6 @@ def run(db, config, stop):
                 except (URLError, OSError, HTTPException, ValueError) as error:
                     LOG.warning("%s poll failed: %s", server, error)
             next_poll = time.monotonic() + config["poll_interval_seconds"]
-        if not stop.is_set() and time.monotonic() >= next_delivery:
-            next_delivery, backoff = deliver(db, config["discord"]["token"], stop, backoff)
         stop.wait(max(0, min(next_poll, next_delivery) - time.monotonic()))
 
 

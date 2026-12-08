@@ -21,6 +21,10 @@ Values are strings, including durations and numbers. An optional field such
 as `{god| of %s}` adds its text only when `god` is present and nonempty.
 Missing required fields are reported to the journal. Discord mentions are disabled.
 
+The bot posts an online announcement to the configured channel each time the
+daemon starts. If Discord is temporarily unavailable, it retries while the
+daemon is running.
+
 ## Run under systemd
 
 On a system with Python 3.11+ at `/usr/bin/python3`, run these commands from
