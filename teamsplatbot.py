@@ -150,10 +150,24 @@ def range_read(url, requested_range, offset=None):
         response = urlopen(request, timeout=TIMEOUT)
     except HTTPError as error:
         with error:
+            if error.code != 416:
+                raise
             end = error.headers.get("Content-Range", "")
-            if error.code == 416 and end == f"bytes */{offset if offset is not None else 0}":
-                return b"", offset or 0
+        match = re.fullmatch(r"bytes \*/(\d+)", end)
+        if match:
+            size = int(match[1])
+        elif offset is not None:
+            # CXC can return 416 at EOF without a Content-Range header.
+            _, size = range_read(url, "bytes=-1")
+        else:
             raise
+        if size < (offset or 0):
+            raise ValueError(f"log size {size} is below saved offset {offset}") from error
+        if match and size != (offset or 0):
+            raise
+        # The log may have grown between the failed request and the tail probe.
+        # Leave the cursor untouched and read any new bytes on the next poll.
+        return b"", size
     with response:
         if response.headers.get("Content-Encoding", "identity").lower() != "identity":
             raise ValueError("log server returned an encoded response")
