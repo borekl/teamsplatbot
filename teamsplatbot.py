@@ -130,8 +130,15 @@ def load_config(path):
     config["feeds"] = feeds
     config["players"] = {p.casefold() for p in players}
     config["poll_interval_seconds"] = interval
+    templates = config["templates"]
+    banner = templates.get("banner", "")
+    if not isinstance(banner, str):
+        raise ValueError("templates.banner must be a string")
+    if len(banner.encode("utf-16-le")) // 2 > 2000:
+        raise ValueError("templates.banner exceeds Discord's message length limit")
+    config["banner"] = banner if banner.strip() else None
     config["templates"] = {
-        event: compile_template(config["templates"][event]) for event in events
+        event: compile_template(templates[event]) for event in events
     }
     return config
 
@@ -253,13 +260,13 @@ def post_message(channel, content, token):
         pass
 
 
-def deliver(db, token, stop, backoff, startup_channel):
+def deliver(db, token, stop, backoff, startup_message):
     """Send the pending startup message and a bounded batch of game events."""
     messages = db.execute(
         "SELECT id, channel, content FROM outbox ORDER BY id LIMIT 25"
     ).fetchall()
-    if startup_channel is not None:
-        messages.insert(0, (None, startup_channel, "TeamSplatBot is online and watching for DCSS events."))
+    if startup_message is not None:
+        messages.insert(0, (None, *startup_message))
     for message_id, channel, content in messages:
         if stop.is_set():
             break
@@ -284,29 +291,31 @@ def deliver(db, token, stop, backoff, startup_channel):
                         delay = float(details["retry_after"])
                     except (ValueError, TypeError, KeyError):
                         delay = backoff
-                    return time.monotonic() + max(1, delay), backoff, startup_channel
+                    return time.monotonic() + max(1, delay), backoff, startup_message
                 if error.code != 400:
-                    return time.monotonic() + backoff, min(backoff * 2, 300), startup_channel
+                    return time.monotonic() + backoff, min(backoff * 2, 300), startup_message
         except (URLError, OSError, HTTPException):
             LOG.warning("Discord network failure for %s", label)
-            return time.monotonic() + backoff, min(backoff * 2, 300), startup_channel
+            return time.monotonic() + backoff, min(backoff * 2, 300), startup_message
         if message_id is None:
-            startup_channel = None
+            startup_message = None
         else:
             with db:
                 db.execute("DELETE FROM outbox WHERE id=?", (message_id,))
         backoff = 1
-    return time.monotonic() + 1, backoff, startup_channel
+    return time.monotonic() + 1, backoff, startup_message
 
 
 def run(db, config, stop):
     next_poll = next_delivery = 0
     backoff = 1
-    startup_channel = config["discord"]["channel_id"]
+    startup_message = None
+    if config["banner"] is not None:
+        startup_message = (config["discord"]["channel_id"], config["banner"])
     while not stop.is_set():
         if time.monotonic() >= next_delivery:
-            next_delivery, backoff, startup_channel = deliver(
-                db, config["discord"]["token"], stop, backoff, startup_channel
+            next_delivery, backoff, startup_message = deliver(
+                db, config["discord"]["token"], stop, backoff, startup_message
             )
         if time.monotonic() >= next_poll:
             for server, feed, url in config["feeds"]:
