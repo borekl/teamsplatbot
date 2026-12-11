@@ -101,10 +101,20 @@ def load_config(path):
     if type(interval) is not int or interval < 1:
         raise ValueError("poll_interval_seconds must be a positive integer")
     discord = config["discord"]
-    channel = discord["channel_id"]
+    aux_key = "aux_channel_id" if "aux_channel_id" in discord else "channel_id"
+    aux_channel = discord[aux_key]
+    main_channel = discord.get("main_channel_id")
     token = discord["token"]
-    if not isinstance(channel, str) or not re.fullmatch(r"[1-9][0-9]*", channel):
-        raise ValueError("discord.channel_id must be a quoted Discord channel ID")
+    channel_keys = [aux_key]
+    if "main_channel_id" in discord:
+        channel_keys.append("main_channel_id")
+    for key in channel_keys:
+        channel = discord[key]
+        if not isinstance(channel, str) or not re.fullmatch(r"[1-9][0-9]*", channel):
+            raise ValueError(f"discord.{key} must be a quoted Discord channel ID")
+    if aux_channel == main_channel:
+        raise ValueError("Discord main and aux channels must be distinct")
+    discord["aux_channel_id"] = aux_channel
     if not isinstance(token, str) or not token or any(c.isspace() for c in token):
         raise ValueError("discord.token must be a nonempty token without whitespace")
     servers = config["servers"]
@@ -228,7 +238,7 @@ def announcement(raw, server, config, feed="game_log_url"):
         raise ValueError(f"{event} template missing field {error.args[0]}") from error
     if not content.strip() or len(content.encode("utf-16-le")) // 2 > 2000:
         raise ValueError(f"{event} template produced empty or oversized content")
-    return content
+    return event, content
 
 
 def poll(db, server, url, config, feed="game_log_url"):
@@ -253,16 +263,24 @@ def poll(db, server, url, config, feed="game_log_url"):
             skip_first = False
         else:
             partial = b""
+    discord = config["discord"]
+    aux_channel = discord["aux_channel_id"]
+    main_channel = discord.get("main_channel_id")
     with db:
         for line in lines:
             try:
-                content = announcement(line, server, config, feed)
+                result = announcement(line, server, config, feed)
             except (ValueError, KeyError) as error:
                 LOG.warning("%s %s malformed record or announcement: %s", server, feed, error)
                 continue
-            if content is not None:
-                db.execute("INSERT INTO outbox(channel, content) VALUES (?, ?)",
-                           (config["discord"]["channel_id"], content))
+            if result is None:
+                continue
+            event, content = result
+            channels = [aux_channel]
+            if event == "won" and main_channel is not None:
+                channels.append(main_channel)
+            db.executemany("INSERT INTO outbox(channel, content) VALUES (?, ?)",
+                           ((channel, content) for channel in channels))
         db.execute("UPDATE cursors SET offset=?, partial=?, skip_first=? WHERE server=? AND url=?",
                    (offset + len(block), partial, skip_first, server, url))
 
@@ -335,7 +353,7 @@ def run(db, config, stop):
     backoff = 1
     startup_message = None
     if config["banner"] is not None:
-        startup_message = (config["discord"]["channel_id"], config["banner"])
+        startup_message = (config["discord"]["aux_channel_id"], config["banner"])
     while not stop.is_set():
         if time.monotonic() >= next_delivery:
             next_delivery, backoff, startup_message = deliver(

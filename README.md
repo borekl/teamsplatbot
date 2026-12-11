@@ -1,14 +1,17 @@
 # TeamSplatBot
 
 TeamSplatBot polls public Dungeon Crawl Stone Soup game logs over HTTPS and
-announces team deaths, wins, and milestones to a Discord channel. It requires Python 3.11+
+announces team deaths, wins, and milestones to Discord. It requires Python 3.11+
 and uses the standard library.
 
 ## Configuration
 
-Copy `config.example.toml` and set your roster, Discord bot token and channel
-ID, and source URLs. Invite the bot to your server and grant it View Channel
-and Send Messages for the configured channel. Keep the populated TOML private.
+Copy `config.example.toml` and set your roster, Discord bot token, channel IDs,
+and source URLs. Set `aux_channel_id` to the channel for all announcements and
+`main_channel_id` to a different channel in the same Discord server for wins
+only. Grant the bot View Channel and Send Messages in both channels. Existing
+configs with `channel_id` still use that channel as aux. Keep the populated
+TOML private.
 
 The roster applies across all servers. Matching is case-insensitive, and
 announcements retain the spelling from the log. Server codes are three or
@@ -28,8 +31,7 @@ An optional field such
 as `{god| of %s}` adds its text only when `god` is present and nonempty.
 Missing required fields are reported to the journal. Discord mentions are disabled.
 
-Set `banner` under `[templates]` to post startup text in the configured
-channel. Omit it or leave it blank for a silent startup. The banner supports
+Set `banner` under `[templates]` to post startup text in the aux channel. Omit it or leave it blank for a silent startup. The banner supports
 Discord Markdown and is sent as written. If Discord is temporarily
 unavailable, the bot retries while the daemon is running.
 
