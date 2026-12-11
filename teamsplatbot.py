@@ -221,7 +221,7 @@ def announcement(raw, server, config, feed="game_log_url"):
     if duration.isdecimal():
         hours, remainder = divmod(int(duration), 3600)
         minutes, seconds = divmod(remainder, 60)
-        fields["dur"] = f"{hours:02d}::{minutes:02d}::{seconds:02d}"
+        fields["dur"] = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
     try:
         content = render(config["templates"][event], fields)
     except KeyError as error:
