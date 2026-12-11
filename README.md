@@ -9,7 +9,7 @@ and uses the standard library.
 Copy `config.example.toml` and set your roster, Discord bot token, channel IDs,
 and source URLs. Set `aux_channel_id` to the channel for all announcements and
 `main_channel_id` to a different channel in the same Discord server for wins
-only. Grant the bot View Channel and Send Messages in both channels. Existing
+and selected milestones. Grant the bot View Channel and Send Messages in both channels. Existing
 configs with `channel_id` still use that channel as aux. Keep the populated
 TOML private.
 
@@ -23,6 +23,23 @@ To enable milestones for a server, set its `milestones_log_url` and add the
 `started` and `milestone` templates from the example TOML. The bot announces
 every milestone for tracked players. Records with `type=begin` use the
 `started` template. Each new milestones feed starts at the end of its log.
+
+To copy selected milestones to main, add `milestone_highlight` at the top
+level of the TOML file, before any section header.
+
+```toml
+milestone_highlight = [
+    { type = "br.end", milestone = { contains = "Elven Halls" } },
+    { type = "br.end", milestone = { contains = "Realm of Zot" } },
+]
+```
+
+All conditions in a rule must match. Any matching rule adds one copy to main,
+even if several rules match the same record. A plain string matches the entire
+log field, and `{ contains = "text" }` matches part of its value. Both are
+case-sensitive. A missing field fails the condition. Rules can match any
+field from the milestones log, including `type = "begin"` for game starts.
+An omitted or empty rule list sends only wins to main.
 
 Templates use named Python format fields drawn from the log, plus `{server}`.
 Values are strings. The `{dur}` field formats elapsed seconds as

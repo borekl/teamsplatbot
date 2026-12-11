@@ -91,6 +91,39 @@ def render(parts, fields):
     return "".join(output)
 
 
+def validate_highlight_rules(rules):
+    if not isinstance(rules, list):
+        raise ValueError("milestone_highlight must be an array of rules")
+    for index, rule in enumerate(rules, 1):
+        if not isinstance(rule, dict) or not rule:
+            raise ValueError(f"milestone_highlight rule {index} must be a nonempty table")
+        for key, condition in rule.items():
+            if not FIELD.fullmatch(key):
+                raise ValueError(f"milestone_highlight rule {index} has an invalid field name")
+            if isinstance(condition, str):
+                continue
+            if (isinstance(condition, dict) and condition.keys() == {"contains"}
+                    and isinstance(condition["contains"], str) and condition["contains"]):
+                continue
+            raise ValueError(
+                f"milestone_highlight rule {index}, field {key}: "
+                "expected a string or a table with a nonempty contains string"
+            )
+
+
+def matches_highlight(fields, rules):
+    return any(
+        all(
+            key in fields and (
+                fields[key] == condition if isinstance(condition, str)
+                else condition["contains"] in fields[key]
+            )
+            for key, condition in rule.items()
+        )
+        for rule in rules
+    )
+
+
 def load_config(path):
     with open(path, "rb") as source:
         config = tomllib.load(source)
@@ -137,6 +170,9 @@ def load_config(path):
     events = ["died", "won"]
     if any(key == "milestones_log_url" for _, key, _ in feeds):
         events.extend(("started", "milestone"))
+    rules = config.get("milestone_highlight", [])
+    validate_highlight_rules(rules)
+    config["milestone_highlight"] = rules
     config["feeds"] = feeds
     config["players"] = {p.casefold() for p in players}
     config["poll_interval_seconds"] = interval
@@ -226,6 +262,9 @@ def announcement(raw, server, config, feed="game_log_url"):
         if outcome in {"quitting", "leaving"}:
             return None
         event = "won" if outcome == "winning" else "died"
+    send_to_main = event == "won" or (
+        feed == "milestones_log_url" and matches_highlight(fields, config.get("milestone_highlight", []))
+    )
     fields["server"] = server
     duration = fields.get("dur", "")
     if duration.isdecimal():
@@ -238,7 +277,7 @@ def announcement(raw, server, config, feed="game_log_url"):
         raise ValueError(f"{event} template missing field {error.args[0]}") from error
     if not content.strip() or len(content.encode("utf-16-le")) // 2 > 2000:
         raise ValueError(f"{event} template produced empty or oversized content")
-    return event, content
+    return send_to_main, content
 
 
 def poll(db, server, url, config, feed="game_log_url"):
@@ -275,9 +314,9 @@ def poll(db, server, url, config, feed="game_log_url"):
                 continue
             if result is None:
                 continue
-            event, content = result
+            send_to_main, content = result
             channels = [aux_channel]
-            if event == "won" and main_channel is not None:
+            if send_to_main and main_channel is not None:
                 channels.append(main_channel)
             db.executemany("INSERT INTO outbox(channel, content) VALUES (?, ?)",
                            ((channel, content) for channel in channels))

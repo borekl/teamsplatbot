@@ -1,6 +1,11 @@
 players = ["Borek"]
 poll_interval_seconds = 60
 
+milestone_highlight = [
+    { type = "br.end", milestone = { contains = "Elven Halls" } },
+    { type = "br.end", milestone = { contains = "Realm of Zot" } },
+]
+
 [discord]
 aux_channel_id = "123456789012345678"
 main_channel_id = "234567890123456789"
