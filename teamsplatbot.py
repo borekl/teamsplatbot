@@ -217,6 +217,11 @@ def announcement(raw, server, config, feed="game_log_url"):
             return None
         event = "won" if outcome == "winning" else "died"
     fields["server"] = server
+    duration = fields.get("dur", "")
+    if duration.isdecimal():
+        hours, remainder = divmod(int(duration), 3600)
+        minutes, seconds = divmod(remainder, 60)
+        fields["dur"] = f"{hours:02d}::{minutes:02d}::{seconds:02d}"
     try:
         content = render(config["templates"][event], fields)
     except KeyError as error:

@@ -22,7 +22,9 @@ every milestone for tracked players. Records with `type=begin` use the
 `started` template. Each new milestones feed starts at the end of its log.
 
 Templates use named Python format fields drawn from the log, plus `{server}`.
-Values are strings, including durations and numbers. An optional field such
+Values are strings. The `{dur}` field formats elapsed seconds as
+`HH::MM::SS` (for example, `01::02::03`), with hours continuing past 24.
+An optional field such
 as `{god| of %s}` adds its text only when `god` is present and nonempty.
 Missing required fields are reported to the journal. Discord mentions are disabled.
 
