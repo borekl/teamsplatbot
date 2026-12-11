@@ -326,6 +326,11 @@ def deliver(db, token, stop, backoff, startup_message):
 
 
 def run(db, config, stop):
+    # Reinitialize each feed at its current end and discard the previous run's queue.
+    with db:
+        db.execute("DELETE FROM cursors")
+        db.execute("DELETE FROM outbox")
+
     next_poll = next_delivery = 0
     backoff = 1
     startup_message = None

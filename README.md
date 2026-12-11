@@ -52,11 +52,10 @@ journalctl -u teamsplatbot.service -f
 ```
 
 systemd creates the state directory at `/var/lib/teamsplatbot`. Run only one
-daemon per state file. Each new server and URL pair starts at the current end
-of its append-only log. Restarts reuse the saved position. Changing the roster
-or templates applies to newly processed records after a service restart.
+daemon per state file. On every start, each feed begins at the end of its log
+as of its first successful check. The bot skips events already in the log and
+discards any announcements still queued from the previous run.
 
-SQLite commits each source offset together with its queued announcements.
-Temporary Discord failures are retried. A restart can duplicate a message if
-Discord accepted it just before the daemon recorded delivery. An HTTP 400
+While the daemon is running, SQLite commits each source offset together with
+its queued announcements. Temporary Discord failures are retried. An HTTP 400
 response is logged and the rejected message is discarded.
