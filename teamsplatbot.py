@@ -91,37 +91,50 @@ def render(parts, fields):
     return "".join(output)
 
 
-def validate_highlight_rules(rules):
-    if not isinstance(rules, list):
-        raise ValueError("milestone_highlight must be an array of rules")
-    for index, rule in enumerate(rules, 1):
-        if not isinstance(rule, dict) or not rule:
-            raise ValueError(f"milestone_highlight rule {index} must be a nonempty table")
-        for key, condition in rule.items():
-            if not FIELD.fullmatch(key):
-                raise ValueError(f"milestone_highlight rule {index} has an invalid field name")
-            if isinstance(condition, str):
-                continue
-            if (isinstance(condition, dict) and condition.keys() == {"contains"}
-                    and isinstance(condition["contains"], str) and condition["contains"]):
-                continue
-            raise ValueError(
-                f"milestone_highlight rule {index}, field {key}: "
-                "expected a string or a table with a nonempty contains string"
-            )
-
-
-def matches_highlight(fields, rules):
-    return any(
-        all(
-            key in fields and (
-                fields[key] == condition if isinstance(condition, str)
-                else condition["contains"] in fields[key]
-            )
-            for key, condition in rule.items()
+def validate_milestone_rule(rule, label):
+    if not isinstance(rule, dict) or not rule:
+        raise ValueError(f"{label} must be a nonempty table")
+    for key, condition in rule.items():
+        if not FIELD.fullmatch(key):
+            raise ValueError(f"{label} has an invalid field name")
+        if isinstance(condition, str):
+            continue
+        if (isinstance(condition, dict) and condition.keys() == {"contains"}
+                and isinstance(condition["contains"], str) and condition["contains"]):
+            continue
+        raise ValueError(
+            f"{label}, field {key}: expected a string or a table with a nonempty contains string"
         )
-        for rule in rules
+
+
+def matches_milestone_rule(fields, rule):
+    return all(
+        key in fields and (
+            fields[key] == condition if isinstance(condition, str)
+            else condition["contains"] in fields[key]
+        )
+        for key, condition in rule.items()
     )
+
+
+def compile_milestone_overrides(entries):
+    if not isinstance(entries, list):
+        raise ValueError("templates.milestone_override must be an array of tables")
+    overrides = []
+    for index, entry in enumerate(entries, 1):
+        label = f"templates.milestone_override entry {index}"
+        if not isinstance(entry, dict) or entry.keys() != {"match", "template"}:
+            raise ValueError(f"{label} must have match and template keys")
+        validate_milestone_rule(entry["match"], f"{label} match")
+        template = entry["template"]
+        if not isinstance(template, str) or not template.strip():
+            raise ValueError(f"{label} template must be a nonempty string")
+        try:
+            parts = compile_template(template)
+        except ValueError as error:
+            raise ValueError(f"{label}: {error}") from error
+        overrides.append((entry["match"], parts))
+    return overrides
 
 
 def load_config(path):
@@ -171,12 +184,16 @@ def load_config(path):
     if any(key == "milestones_log_url" for _, key, _ in feeds):
         events.extend(("started", "milestone"))
     rules = config.get("milestone_highlight", [])
-    validate_highlight_rules(rules)
+    if not isinstance(rules, list):
+        raise ValueError("milestone_highlight must be an array of rules")
+    for index, rule in enumerate(rules, 1):
+        validate_milestone_rule(rule, f"milestone_highlight rule {index}")
     config["milestone_highlight"] = rules
     config["feeds"] = feeds
     config["players"] = {p.casefold() for p in players}
     config["poll_interval_seconds"] = interval
     templates = config["templates"]
+    config["milestone_overrides"] = compile_milestone_overrides(templates.get("milestone_override", []))
     banner = templates.get("banner", "")
     if not isinstance(banner, str):
         raise ValueError("templates.banner must be a string")
@@ -262,9 +279,18 @@ def announcement(raw, server, config, feed="game_log_url"):
         if outcome in {"quitting", "leaving"}:
             return None
         event = "won" if outcome == "winning" else "died"
-    send_to_main = event == "won" or (
-        feed == "milestones_log_url" and matches_highlight(fields, config.get("milestone_highlight", []))
-    )
+    template = config["templates"][event]
+    template_label = event
+    send_to_main = event == "won"
+    if feed == "milestones_log_url":
+        send_to_main = any(
+            matches_milestone_rule(fields, rule) for rule in config["milestone_highlight"]
+        )
+        for index, (rule, override) in enumerate(config["milestone_overrides"], 1):
+            if matches_milestone_rule(fields, rule):
+                template = override
+                template_label = f"milestone override {index}"
+                break
     fields["server"] = server
     duration = fields.get("dur", "")
     if duration.isdecimal():
@@ -272,11 +298,11 @@ def announcement(raw, server, config, feed="game_log_url"):
         minutes, seconds = divmod(remainder, 60)
         fields["dur"] = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
     try:
-        content = render(config["templates"][event], fields)
+        content = render(template, fields)
     except KeyError as error:
-        raise ValueError(f"{event} template missing field {error.args[0]}") from error
+        raise ValueError(f"{template_label} template missing field {error.args[0]}") from error
     if not content.strip() or len(content.encode("utf-16-le")) // 2 > 2000:
-        raise ValueError(f"{event} template produced empty or oversized content")
+        raise ValueError(f"{template_label} template produced empty or oversized content")
     return send_to_main, content
 
 

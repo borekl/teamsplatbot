@@ -52,6 +52,27 @@ Set `banner` under `[templates]` to post startup text in the aux channel. Omit i
 Discord Markdown and is sent as written. If Discord is temporarily
 unavailable, the bot retries while the daemon is running.
 
+### Milestone template overrides
+
+Add override tables after the existing values in `[templates]`. Each
+`match` uses the same conditions as `milestone_highlight`.
+
+```toml
+[[templates.milestone_override]]
+match = { type = "br.end", milestone = { contains = "Elven Halls" } }
+template = "**{name}** reached the final floor of the Elven Halls ({place})."
+
+[[templates.milestone_override]]
+match = { type = "br.end" }
+template = "{name} reached the final floor of a branch ({place})."
+```
+
+The first matching override wins. Put specific rules before broader ones.
+When no rule matches, starts use `started` and other milestones use
+`milestone`. A rule can match `type = "begin"` to override a start.
+The selected template supplies the wording in every destination channel.
+`milestone_highlight` still controls which milestones go to main.
+
 ## Run under systemd
 
 On a system with Python 3.11+ at `/usr/bin/python3`, run these commands from
